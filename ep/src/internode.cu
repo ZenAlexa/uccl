@@ -184,22 +184,6 @@ __global__ void notify_dispatch(
     for (int i = thread_id; i < rdma_num_int_clean; i += num_threads)
       rdma_buffer_ptr_int[rdma_clean_offset + i] = 0;
 
-    auto atomic_ptr_u64 = reinterpret_cast<uint64_t*>(atomic_buffer_ptr);
-    auto rdma_channel_head = SymBuffer<uint64_t, false>(
-        atomic_buffer_ptr, 1, kNumRDMARanks, 0, num_channels);
-    auto rdma_channel_tail = SymBuffer<uint64_t, false>(
-        atomic_buffer_ptr, 1, kNumRDMARanks, 0, num_channels);
-    // Clean atomic_buffer_ptr
-    EP_DEVICE_ASSERT(rdma_channel_tail.total_bytes +
-                         rdma_channel_head.total_bytes <=
-                     kAtomicBufferSize);
-    int num_atomic_slots =
-        (rdma_channel_tail.total_bytes + rdma_channel_head.total_bytes) /
-        sizeof(uint64_t);
-#pragma unroll
-    for (int i = thread_id; i < num_atomic_slots; i += num_threads)
-      atomic_ptr_u64[i] = 0ull;
-
     __syncthreads();
 
 // Copy to send buffer
@@ -249,6 +233,29 @@ __global__ void notify_dispatch(
     if (thread_id == WARP_SIZE) {
       uccl::quiet(d2h_channel_addrs, num_d2h_channel_addrs, nvl_rank);
     }
+    __syncthreads();
+
+    // Clean atomic_buffer_ptr. Each peer's quiet before the first barrier
+    // delivered the head and tail updates it sent during the previous call.
+    // With write-with-immediate emulation, the proxy thread that owns the QP
+    // applies such an update only when it polls its CQ. The quiet above makes
+    // every proxy thread poll its CQ until empty after that barrier, so the
+    // counters are cleared only now. Peers update them again only after the
+    // barrier below.
+    auto atomic_ptr_u64 = reinterpret_cast<uint64_t*>(atomic_buffer_ptr);
+    auto rdma_channel_head = SymBuffer<uint64_t, false>(
+        atomic_buffer_ptr, 1, kNumRDMARanks, 0, num_channels);
+    auto rdma_channel_tail = SymBuffer<uint64_t, false>(
+        atomic_buffer_ptr, 1, kNumRDMARanks, 0, num_channels);
+    EP_DEVICE_ASSERT(rdma_channel_tail.total_bytes +
+                         rdma_channel_head.total_bytes <=
+                     kAtomicBufferSize);
+    int num_atomic_slots =
+        (rdma_channel_tail.total_bytes + rdma_channel_head.total_bytes) /
+        sizeof(uint64_t);
+#pragma unroll
+    for (int i = thread_id; i < num_atomic_slots; i += num_threads)
+      atomic_ptr_u64[i] = 0ull;
     __syncthreads();
 
     // Barrier
@@ -1778,6 +1785,15 @@ __global__ void cached_notify(
 
     // Barrier for NVL
     barrier_block<NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
+
+    // Each peer's quiet before this barrier delivered the head and tail
+    // updates it sent during the previous call. With write-with-immediate
+    // emulation, the proxy thread that owns the QP applies such an update only
+    // when it polls its CQ. Quiet every proxy thread so these updates are
+    // applied before the counters are cleared below.
+    if (thread_id == WARP_SIZE)
+      uccl::quiet(d2h_channel_addrs, num_d2h_channel_addrs, nvl_rank, 3);
+    __syncthreads();
 
     // Clean RDMA buffer
     auto rdma_buffer_ptr_int = static_cast<int*>(rdma_buffer_ptr);

@@ -116,13 +116,12 @@ class Proxy {
   void post_cxi_commands(std::vector<uint64_t> const& wrs_to_post,
                          std::vector<TransferCmd> const& cmds_to_post);
   void poll_cxi_completions();
-  void complete_cxi_quiet();
+  void complete_quiet();
   CxiTransport* cxi_transport_for_rank(int rank) const;
   uint64_t load_cxi_barrier_word_sum(size_t slot) const;
   void post_barrier_msg(int dst_rank, bool ack, uint64_t seq);
   void send_barrier(uint64_t wr);
   void barrier_check();
-  void quiet(std::vector<uint64_t> wrs, std::vector<TransferCmd> cmds);
   void quiet_cq();
   RDMAConnectionInfo local_info_{}, remote_info_{};
 
@@ -158,9 +157,11 @@ class Proxy {
   size_t cxi_outstanding_ops_ = 0;
   // A QUIET read from one D2H ring fences all rings of this thread. It is
   // acked only after a later pass read every sibling ring until empty and all
-  // posted CXI operations completed (see post_gpu_command()).
-  bool cxi_quiet_pending_ = false;
-  uint64_t cxi_quiet_wr_ = 0;
+  // posted operations completed (see post_gpu_command()). On verbs the ack
+  // also means quiet_cq() polled the CQ until empty after the QUIET was read,
+  // so write-with-immediate updates that peers delivered are applied.
+  bool quiet_pending_ = false;
+  uint64_t pending_quiet_wr_ = 0;
   std::vector<TransferCmd> postponed_atomics_;
   std::vector<uint64_t> postponed_wr_ids_;
 

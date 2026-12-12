@@ -890,14 +890,14 @@ void Proxy::post_gpu_command(uint64_t& my_tail, size_t& seen) {
   size_t thread_pending = 0;
   for (auto const& pend : fifo_pending_) thread_pending += pend.size();
 #endif
-  // A CXI QUIET read in pass k is acked at the end of pass k+1 (or later) if
-  // that pass read every sibling ring until empty; a ring that stops early
-  // keeps it pending. Assumes no other producer pushes to these rings while
-  // the QUIET is pending.
-  bool const check_cxi_quiet = cxi_quiet_pending_;
-  size_t const cxi_quiet_rb_idx =
-      check_cxi_quiet ? static_cast<size_t>(cxi_quiet_wr_ >> 32) : SIZE_MAX;
-  bool cxi_siblings_drained = true;
+  // A QUIET read in pass k is acked at the end of pass k+1 (or later) if that
+  // pass read every sibling ring until empty; a ring that stops early keeps it
+  // pending. Assumes no other producer pushes to these rings while the QUIET
+  // is pending.
+  bool const check_quiet = quiet_pending_;
+  size_t const quiet_rb_idx =
+      check_quiet ? static_cast<size_t>(pending_quiet_wr_ >> 32) : SIZE_MAX;
+  bool siblings_drained = true;
   // Multi-ring buffer processing: collect commands from all ring buffers
   // Process each ring buffer (similar to test_multi_ring_throughput.cu)
   for (size_t rb_idx = 0; rb_idx < cfg_.d2h_queues.size(); rb_idx++) {
@@ -986,8 +986,8 @@ void Proxy::post_gpu_command(uint64_t& my_tail, size_t& seen) {
       }
     }
 
-    if (!ring_drained && rb_idx != cxi_quiet_rb_idx) {
-      cxi_siblings_drained = false;
+    if (!ring_drained && rb_idx != quiet_rb_idx) {
+      siblings_drained = false;
     }
 
 #else
@@ -1015,13 +1015,13 @@ void Proxy::post_gpu_command(uint64_t& my_tail, size_t& seen) {
       // NOTE(MaoZiming): Non-blocking. prevent local and remote both while
       // loop.
       if (cmd == CmdType::EMPTY) {
-        if (rb_idx != cxi_quiet_rb_idx) cxi_siblings_drained = false;
+        if (rb_idx != quiet_rb_idx) siblings_drained = false;
         break;
       }
 
       TransferCmd& cmd_entry = h->load_cmd_entry(i);
       if (cmd_entry.cmd_type == CmdType::EMPTY) {
-        if (rb_idx != cxi_quiet_rb_idx) cxi_siblings_drained = false;
+        if (rb_idx != quiet_rb_idx) siblings_drained = false;
         break;
       }
 
@@ -1075,7 +1075,7 @@ void Proxy::post_gpu_command(uint64_t& my_tail, size_t& seen) {
 #endif
   }
 
-  if (check_cxi_quiet && cxi_siblings_drained) complete_cxi_quiet();
+  if (check_quiet && siblings_drained) complete_quiet();
 
   // This does not deallocate the memory, saving malloc overhead.
   wrs_to_post.clear();
@@ -1232,13 +1232,17 @@ void Proxy::poll_cxi_completions() {
   if (ne > 0) adaptive_sleeper_.update_timer();
 }
 
-void Proxy::complete_cxi_quiet() {
-  while (cxi_outstanding_ops_ > 0) {
-    poll_cxi_completions();
-    if (cxi_outstanding_ops_ > 0) cpu_relax();
+void Proxy::complete_quiet() {
+  if (use_cxi_transport()) {
+    while (cxi_outstanding_ops_ > 0) {
+      poll_cxi_completions();
+      if (cxi_outstanding_ops_ > 0) cpu_relax();
+    }
+  } else {
+    quiet_cq();
   }
-  acked_wrs_.insert(cxi_quiet_wr_);
-  cxi_quiet_pending_ = false;
+  acked_wrs_.insert(pending_quiet_wr_);
+  quiet_pending_ = false;
 }
 
 void Proxy::post_cxi_commands(std::vector<uint64_t> const& wrs_to_post,
@@ -1298,11 +1302,11 @@ void Proxy::post_cxi_commands(std::vector<uint64_t> const& wrs_to_post,
         // Do not drain here: commands of sibling rings that this batch holds
         // after the QUIET, or that are not read yet, would not be covered.
         // post_gpu_command() completes the QUIET after a full pass.
-        if (cxi_quiet_pending_) {
+        if (quiet_pending_) {
           throw std::runtime_error("CXI QUIET posted while one is pending");
         }
-        cxi_quiet_pending_ = true;
-        cxi_quiet_wr_ = wrs_to_post[i];
+        quiet_pending_ = true;
+        pending_quiet_wr_ = wrs_to_post[i];
         break;
       case CmdType::BARRIER:
         send_barrier(wrs_to_post[i]);
@@ -1444,15 +1448,27 @@ void Proxy::post_gpu_commands_mixed(
 #ifdef USE_MSCCLPP_FIFO_BACKEND
     assert(quiet_wrs.size() == 1 && ctx_.quiet_wr == -1);
 #endif
+    // Do not drain here, as on CXI: post_gpu_command() completes the QUIET
+    // after a full pass, so commands of sibling rings are covered too.
     ctx_.quiet_wr = quiet_wrs[0];
-    quiet(quiet_wrs, quiet_cmds);
+    quiet_pending_ = true;
+    pending_quiet_wr_ = quiet_wrs[0];
     quiet_wrs.clear();
     quiet_cmds.clear();
   }
 }
 
 void Proxy::quiet_cq() {
-  auto outstanding_batches = [&]() -> size_t { return 0; };
+  // Commands this thread posted before the QUIET that have not completed.
+  // Only the FIFO backend, which common.hpp always selects, records them.
+  std::vector<uint64_t> outstanding;
+#ifdef USE_MSCCLPP_FIFO_BACKEND
+  for (auto const& pend : fifo_pending_)
+    for (auto const& entry : pend)
+      if (entry.first != pending_quiet_wr_ &&
+          acked_wrs_.count(entry.first) == 0)
+        outstanding.push_back(entry.first);
+#endif
   constexpr int kConsecutiveEmptyToExit = 3;
   int empty_iters = 0;
   ibv_wc wc[kMaxOutstandingSends];
@@ -1475,25 +1491,28 @@ void Proxy::quiet_cq() {
                               cfg_.num_experts, cfg_.num_ranks);
       }
 #endif
+      outstanding.erase(std::remove_if(outstanding.begin(), outstanding.end(),
+                                       [&](uint64_t wr) {
+                                         return acked_wrs_.count(wr) != 0;
+                                       }),
+                        outstanding.end());
     } else {
       ++empty_iters;
     }
-    if (outstanding_batches() == 0 && empty_iters >= kConsecutiveEmptyToExit) {
+    // Keep the empty polls: they also apply the write-with-immediate updates
+    // that peers delivered before the QUIET, and notify_dispatch() and
+    // cached_notify() rely on that before they clear the RDMA head and tail
+    // counters.
+    if (empty_iters >= kConsecutiveEmptyToExit && outstanding.empty()) {
       break;
     }
     auto now = clock::now();
     if (now - last_log > std::chrono::milliseconds(1000)) {
       fprintf(stderr, "[quiet] polling... outstanding=%zu\n",
-              outstanding_batches());
+              outstanding.size());
       last_log = now;
     }
   }
-}
-
-void Proxy::quiet(std::vector<uint64_t> wrs, std::vector<TransferCmd> cmds) {
-  assert(cmds.size() == 1 && "quiet size must be 1");
-  quiet_cq();
-  acked_wrs_.insert(wrs[0]);
 }
 
 void Proxy::destroy() {
